@@ -20,7 +20,6 @@ type Auth struct {
 	ttlSeconds int64
 	repos      Repositories
 	audit      *AuditWriter
-	cache      principalCache
 }
 
 type LoginResult struct {
@@ -140,8 +139,12 @@ func (s *Auth) Authenticate(ctx context.Context, token string) (domain.Principal
 	tokenHash := security.HashToken(token)
 	session, err := s.repos.Sessions.ByTokenHash(ctx, tokenHash)
 	if err != nil {
-		if cached, ok := s.cache.lookup(tokenHash); ok {
-			return cached, nil
+		// When the identity store is unavailable, we cannot verify whether the
+		// token has been revoked or expired, so access must be denied rather
+		// than served from a stale cache. Surface the unavailability so the
+		// caller can distinguish it from a genuine authentication failure.
+		if errors.Is(err, domain.ErrUnavailable) {
+			return domain.Principal{}, domain.ErrUnavailable
 		}
 		return domain.Principal{}, domain.ErrUnauthorized
 	}
@@ -150,15 +153,19 @@ func (s *Auth) Authenticate(ctx context.Context, token string) (domain.Principal
 		return domain.Principal{}, domain.ErrUnauthorized
 	}
 	user, err := s.repos.Users.ByID(ctx, session.UserID)
-	if err != nil || !user.Active {
+	if err != nil {
+		if errors.Is(err, domain.ErrUnavailable) {
+			return domain.Principal{}, domain.ErrUnavailable
+		}
+		return domain.Principal{}, domain.ErrUnauthorized
+	}
+	if !user.Active {
 		return domain.Principal{}, domain.ErrUnauthorized
 	}
 	if err := s.repos.Sessions.Touch(ctx, session.ID, now); err != nil {
 		return domain.Principal{}, fmt.Errorf("touch authenticated session: %w", err)
 	}
-	principal := domain.Principal{UserID: user.ID, SessionID: session.ID, Role: user.Role, Email: user.Email}
-	s.cache.remember(tokenHash, principal)
-	return principal, nil
+	return domain.Principal{UserID: user.ID, SessionID: session.ID, Role: user.Role, Email: user.Email}, nil
 }
 
 func (s *Auth) Logout(ctx context.Context, principal domain.Principal, requestID string) error {
