@@ -210,6 +210,118 @@ func TestCompleteCaseLifecyclePersistsEveryInvariant(t *testing.T) {
 	}
 }
 
+// archivedCaseFixture drives a case through the full lifecycle to the archived
+// state so destruction-boundary tests can reuse it without repeating the flow.
+func archivedCaseFixture(t *testing.T, f *fixture, key string) (domain.Case, domain.Document, domain.TranslationVersion) {
+	t.Helper()
+	created := f.createCase(t, []DocumentInput{standardDocument(key + ".pdf")}, key)
+	caseItem := created.Case
+	document := created.Documents[0]
+	_, err := f.services.Assignments.Assign(f.ctx, f.principal(f.coordinator), caseItem.ID,
+		AssignInput{DocumentID: document.ID, AssigneeID: f.translator.ID, AssignmentRole: domain.AssignmentTranslator,
+			StartsAt: f.clock.Now().Add(time.Hour), EndsAt: f.clock.Now().Add(12 * time.Hour)},
+		RequestMeta{RequestID: "req-assign-" + key})
+	if err != nil {
+		t.Fatalf("translator assignment error: %v", err)
+	}
+	document, err = f.services.Queries.repos.Documents.ByID(f.ctx, document.ID)
+	if err != nil {
+		t.Fatalf("reload assigned document: %v", err)
+	}
+	_, err = f.services.Assignments.Assign(f.ctx, f.principal(f.coordinator), caseItem.ID,
+		AssignInput{DocumentID: document.ID, AssigneeID: f.reviewer.ID, AssignmentRole: domain.AssignmentLegalReviewer,
+			StartsAt: f.clock.Now().Add(12 * time.Hour), EndsAt: f.clock.Now().Add(24 * time.Hour)},
+		RequestMeta{RequestID: "req-reviewer-" + key})
+	if err != nil {
+		t.Fatalf("reviewer assignment error: %v", err)
+	}
+	version, err := f.services.Translations.Submit(f.ctx, f.principal(f.translator), document.ID,
+		SubmitVersionInput{Content: "Translated legal statement", SourceKind: domain.SourceAIAssisted,
+			SourceLabel: "internal-llm/model-2026-08", ExpectedDocumentVer: document.Version,
+			ExpectedDocumentHead: document.HeadVersionID}, RequestMeta{RequestID: "req-submit-" + key})
+	if err != nil {
+		t.Fatalf("Translations.Submit() error: %v", err)
+	}
+	if _, err := f.services.Reviews.Decide(f.ctx, f.principal(f.reviewer), version.ID,
+		ReviewInput{Decision: domain.ReviewApproved, Notes: "Terminology and citations verified"},
+		RequestMeta{RequestID: "req-review-" + key}); err != nil {
+		t.Fatalf("Reviews.Decide() error: %v", err)
+	}
+	if _, err := f.services.Delivery.Confirm(f.ctx, f.principal(f.coordinator), caseItem.ID,
+		ConfirmDeliveryInput{VersionID: version.ID, AcceptedBy: "Client Legal Director"},
+		RequestMeta{RequestID: "req-confirm-" + key}); err != nil {
+		t.Fatalf("Delivery.Confirm() error: %v", err)
+	}
+	caseItem, err = f.services.Queries.repos.Cases.ByID(f.ctx, caseItem.ID)
+	if err != nil {
+		t.Fatalf("reload delivered case: %v", err)
+	}
+	retentionUntil := f.clock.Now().Add(30 * 24 * time.Hour)
+	caseItem, err = f.services.Retention.Archive(f.ctx, f.principal(f.coordinator), caseItem.ID,
+		retentionUntil, caseItem.Version, RequestMeta{RequestID: "req-archive-" + key})
+	if err != nil {
+		t.Fatalf("Retention.Archive() error: %v", err)
+	}
+	f.clock.Advance(31 * 24 * time.Hour)
+	return caseItem, document, version
+}
+
+func TestDestroyRollsBackArtifactsWhenCertificateStorageFails(t *testing.T) {
+	f := newFixture(t)
+	caseItem, document, version := archivedCaseFixture(t, f, "destroy-rollback")
+
+	approvalRef := "APPROVAL-2026-77"
+	details := "Cryptographic deletion verified"
+	now := f.clock.Now()
+	// Seed a pre-existing destruction certificate carrying the exact digest the
+	// Destroy call is about to compute, so certificate storage fails with a unique
+	// constraint violation inside the transaction.
+	conflictDigest := security.ContentDigest(caseItem.ID, approvalRef, details, now.UTC().Format(time.RFC3339Nano))
+	if _, err := f.db.SQL().Exec(`INSERT INTO destruction_certificates(id,case_id,approved_by,certificate_digest,destroyed_at,details)
+        VALUES('dst-conflict',?,?,'?',?,?)`, caseItem.ID, f.admin.ID, conflictDigest,
+		now.UTC().Format(time.RFC3339Nano), details); err != nil {
+		t.Fatalf("seed conflict certificate: %v", err)
+	}
+
+	_, err := f.services.Retention.Destroy(f.ctx, f.principal(f.admin), caseItem.ID,
+		DestroyInput{ExpectedVersion: caseItem.Version, ApprovalRef: approvalRef, Details: details},
+		RequestMeta{RequestID: "req-destroy-fail"})
+	if err == nil {
+		t.Fatalf("Destroy succeeded despite conflicting certificate digest; expected storage failure")
+	}
+
+	// The case must remain archived (not destroyed) and at the same version.
+	caseAfter, err := f.services.Queries.repos.Cases.ByID(f.ctx, caseItem.ID)
+	if err != nil {
+		t.Fatalf("reload case after failed destroy: %v", err)
+	}
+	if caseAfter.Status != domain.CaseArchived || caseAfter.Version != caseItem.Version {
+		t.Fatalf("failed destroy mutated case status=%s version=%d, want archived version %d",
+			caseAfter.Status, caseAfter.Version, caseItem.Version)
+	}
+	// No irreversible cleanup may have happened: the client receipt, document and
+	// translation version must all still be present.
+	var receiptCount, documentCount, versionCount int
+	if err := f.db.SQL().QueryRow(`SELECT COUNT(*) FROM client_receipts WHERE case_id=?`, caseItem.ID).Scan(&receiptCount); err != nil {
+		t.Fatalf("count receipts: %v", err)
+	}
+	if receiptCount != 1 {
+		t.Fatalf("receipt count = %d, want 1 (irreversible purge must roll back)", receiptCount)
+	}
+	if err := f.db.SQL().QueryRow(`SELECT COUNT(*) FROM documents WHERE id=?`, document.ID).Scan(&documentCount); err != nil {
+		t.Fatalf("count documents: %v", err)
+	}
+	if documentCount != 1 {
+		t.Fatalf("document count = %d, want 1 (irreversible purge must roll back)", documentCount)
+	}
+	if err := f.db.SQL().QueryRow(`SELECT COUNT(*) FROM translation_versions WHERE id=?`, version.ID).Scan(&versionCount); err != nil {
+		t.Fatalf("count versions: %v", err)
+	}
+	if versionCount != 1 {
+		t.Fatalf("version count = %d, want 1 (irreversible purge must roll back)", versionCount)
+	}
+}
+
 func TestCaseCreationIsIdempotentAndRequestBound(t *testing.T) {
 	f := newFixture(t)
 	input := CreateCaseInput{ClientReference: "IDEMP-1", Title: "Arbitration notice", SourceLanguage: "fr",

@@ -100,9 +100,6 @@ func (s *RetentionManager) Destroy(ctx context.Context, principal domain.Princip
 	certificate := domain.DestructionCertificate{ID: id, CaseID: caseID, ApprovedBy: principal.UserID,
 		CertificateDigest: security.ContentDigest(caseID, input.ApprovalRef, input.Details, timestampValue(now)),
 		DestroyedAt:       now, Details: input.Details}
-	if err := s.repos.Delivery.PurgeCaseArtifacts(ctx, caseID); err != nil {
-		return domain.DestructionCertificate{}, fmt.Errorf("purge destruction artifacts: %w", err)
-	}
 	err = s.db.WithinTx(ctx, nil, func(tx *sql.Tx) error {
 		if err := s.repos.Delivery.With(tx).CreateDestructionCertificate(ctx, certificate); err != nil {
 			return err
@@ -114,11 +111,16 @@ func (s *RetentionManager) Destroy(ctx context.Context, principal domain.Princip
 		if _, err := s.repos.Jobs.With(tx).CancelByObject(ctx, "retention_due", item.ID, now); err != nil {
 			return err
 		}
-		_, err = s.audit.Append(ctx, tx, AuditInput{ActorID: principal.UserID, CaseID: item.ID,
+		if _, err := s.audit.Append(ctx, tx, AuditInput{ActorID: principal.UserID, CaseID: item.ID,
 			ObjectType: "destruction_certificate", ObjectID: certificate.ID, Action: "case_destroy", Result: "success",
 			RequestID: meta.RequestID, Details: map[string]any{"approval_ref": input.ApprovalRef,
-				"certificate_digest": certificate.CertificateDigest}, At: now})
-		return err
+				"certificate_digest": certificate.CertificateDigest}, At: now}); err != nil {
+			return err
+		}
+		// Irreversible artifact cleanup runs last, only after the certificate, status transition,
+		// job cancellation and audit trail have all succeeded within the same transaction. Any
+		// earlier failure rolls the whole transaction back so receipts, documents and versions survive.
+		return s.repos.Delivery.With(tx).PurgeCaseArtifacts(ctx, caseID)
 	})
 	if err != nil {
 		return domain.DestructionCertificate{}, fmt.Errorf("destroy case transaction: %w", err)
