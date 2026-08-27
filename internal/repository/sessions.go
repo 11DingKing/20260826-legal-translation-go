@@ -61,17 +61,6 @@ func (r *Sessions) Revoke(ctx context.Context, sessionID string, now time.Time) 
 	return changed == 1, nil
 }
 
-func (r *Sessions) RevokeImmediately(ctx context.Context, sessionID string, now time.Time) error {
-	revoked, err := r.Revoke(ctx, sessionID, now)
-	if err != nil {
-		return fmt.Errorf("revoke session immediately: %w", err)
-	}
-	if !revoked {
-		return domain.ErrUnauthorized
-	}
-	return nil
-}
-
 func (r *Sessions) Touch(ctx context.Context, sessionID string, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE sessions SET last_seen_at=? WHERE id=? AND revoked_at IS NULL AND expires_at>?`, timestamp(now), sessionID, timestamp(now))
 	if err != nil {

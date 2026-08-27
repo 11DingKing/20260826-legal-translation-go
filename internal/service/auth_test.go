@@ -44,6 +44,30 @@ func TestLoginAuthenticateLogoutAndExpiry(t *testing.T) {
 	}
 }
 
+func TestLogoutRollsBackRevocationWhenAuditFails(t *testing.T) {
+	f := newFixture(t)
+	login, err := f.services.Auth.Login(f.ctx, f.coordinator.Email, fixturePassword, "req-login")
+	if err != nil {
+		t.Fatalf("Login() error: %v", err)
+	}
+	identity, err := f.services.Auth.Authenticate(f.ctx, login.Token)
+	if err != nil {
+		t.Fatalf("Authenticate() error: %v", err)
+	}
+	// Simulate the audit ledger temporarily refusing writes.
+	if _, err := f.db.SQL().ExecContext(f.ctx, `DROP TABLE audit_events`); err != nil {
+		t.Fatalf("drop audit_events: %v", err)
+	}
+	if err := f.services.Auth.Logout(f.ctx, identity, "req-logout"); err == nil {
+		t.Fatal("Logout() with audit ledger down succeeded; want failure surfaced")
+	}
+	// Revocation must roll back with the audit write so the two stay consistent:
+	// the token remains usable and the caller can retry the logout.
+	if _, err := f.services.Auth.Authenticate(f.ctx, login.Token); err != nil {
+		t.Fatalf("Authenticate() after failed logout error = %v, want token still valid", err)
+	}
+}
+
 func TestLoginDoesNotRevealCredentialFailureCause(t *testing.T) {
 	f := newFixture(t)
 	tests := []struct {

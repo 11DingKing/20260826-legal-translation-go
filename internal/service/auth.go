@@ -156,11 +156,15 @@ func (s *Auth) Authenticate(ctx context.Context, token string) (domain.Principal
 
 func (s *Auth) Logout(ctx context.Context, principal domain.Principal, requestID string) error {
 	now := s.clock.Now()
-	if err := s.repos.Sessions.RevokeImmediately(ctx, principal.SessionID, now); err != nil {
-		return err
-	}
 	return s.db.WithinTx(ctx, nil, func(tx *sql.Tx) error {
-		_, err := s.audit.Append(ctx, tx, AuditInput{ActorID: principal.UserID, ObjectType: "session", ObjectID: principal.SessionID,
+		revoked, err := s.repos.Sessions.With(tx).Revoke(ctx, principal.SessionID, now)
+		if err != nil {
+			return err
+		}
+		if !revoked {
+			return domain.ErrUnauthorized
+		}
+		_, err = s.audit.Append(ctx, tx, AuditInput{ActorID: principal.UserID, ObjectType: "session", ObjectID: principal.SessionID,
 			Action: "logout", Result: "success", RequestID: requestID, Details: map[string]any{"revoked": true}, At: now})
 		return err
 	})
