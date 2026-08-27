@@ -1,0 +1,9 @@
+.git
+.gomark-authoring
+.cache
+data
+*.db
+*.db-shm
+*.db-wal
+coverage.out
+legal-translation-go
