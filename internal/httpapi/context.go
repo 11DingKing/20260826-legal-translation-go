@@ -30,8 +30,3 @@ func principal(ctx context.Context) (domain.Principal, bool) {
 	value, ok := ctx.Value(principalKey).(domain.Principal)
 	return value, ok
 }
-
-func detachedWorkflowContext(ctx context.Context) context.Context {
-	detached := context.WithoutCancel(ctx)
-	return withRequestID(detached, requestID(ctx))
-}

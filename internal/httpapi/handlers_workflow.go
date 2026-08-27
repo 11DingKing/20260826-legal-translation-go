@@ -38,7 +38,7 @@ func (s *Server) submitVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	result, err := s.services.Translations.Submit(detachedWorkflowContext(r.Context()), identity, r.PathValue("documentID"), input, meta(r))
+	result, err := s.services.Translations.Submit(r.Context(), identity, r.PathValue("documentID"), input, meta(r))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -57,7 +57,7 @@ func (s *Server) reviewVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	result, err := s.services.Reviews.Decide(detachedWorkflowContext(r.Context()), identity, r.PathValue("versionID"), input, meta(r))
+	result, err := s.services.Reviews.Decide(r.Context(), identity, r.PathValue("versionID"), input, meta(r))
 	if err != nil {
 		writeError(w, r, err)
 		return

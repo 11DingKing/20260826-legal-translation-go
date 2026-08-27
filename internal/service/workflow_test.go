@@ -308,3 +308,62 @@ func TestUrgentAssignmentPreemptsOrdinaryConflictAtomically(t *testing.T) {
 		t.Fatalf("assignment statuses first=%s urgent=%s", firstStatus, urgentStatus)
 	}
 }
+
+// TestSubmitTranslationRollsBackWhenClientDisconnects guards against the
+// disconnected-client hazard: when the translator's connection drops mid-submit,
+// the cancelled request context must abort the transaction rather than let the
+// version write and document/case state advancement commit in the background.
+// Submit carries no idempotency key, so a background commit would later collide
+// with the client's retry. Cancellation must propagate end to end.
+func TestSubmitTranslationRollsBackWhenClientDisconnects(t *testing.T) {
+	f := newFixture(t)
+	created := f.createCase(t, []DocumentInput{standardDocument("disconnect.pdf")}, "disconnect")
+	document := created.Documents[0]
+	if _, err := f.services.Assignments.Assign(f.ctx, f.principal(f.coordinator), created.Case.ID,
+		AssignInput{DocumentID: document.ID, AssigneeID: f.translator.ID, AssignmentRole: domain.AssignmentTranslator,
+			StartsAt: f.clock.Now().Add(time.Hour), EndsAt: f.clock.Now().Add(12 * time.Hour)},
+		RequestMeta{RequestID: "req-assign-disconnect"}); err != nil {
+		t.Fatalf("translator assignment error: %v", err)
+	}
+	document, err := f.services.Queries.repos.Documents.ByID(f.ctx, document.ID)
+	if err != nil {
+		t.Fatalf("reload assigned document: %v", err)
+	}
+	caseBefore, err := f.services.Queries.repos.Cases.ByID(f.ctx, created.Case.ID)
+	if err != nil {
+		t.Fatalf("reload assigned case: %v", err)
+	}
+
+	// Cancel the request context before submitting, simulating a dropped connection.
+	ctx, cancel := context.WithCancel(f.ctx)
+	cancel()
+	_, err = f.services.Translations.Submit(ctx, f.principal(f.translator), document.ID,
+		SubmitVersionInput{Content: "Translated legal statement", SourceKind: domain.SourceAIAssisted,
+			SourceLabel: "internal-llm/model-2026-08", ExpectedDocumentVer: document.Version,
+			ExpectedDocumentHead: document.HeadVersionID}, RequestMeta{RequestID: "req-submit-disconnect"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Submit() with cancelled context error = %v, want context.Canceled", err)
+	}
+
+	var versionCount int
+	if err := f.db.SQL().QueryRow(`SELECT COUNT(*) FROM translation_versions WHERE document_id=?`, document.ID).Scan(&versionCount); err != nil {
+		t.Fatalf("count translation versions: %v", err)
+	}
+	if versionCount != 0 {
+		t.Fatalf("cancelled submit left %d translation versions behind", versionCount)
+	}
+	after, err := f.services.Queries.repos.Documents.ByID(f.ctx, document.ID)
+	if err != nil {
+		t.Fatalf("reload document after cancelled submit: %v", err)
+	}
+	if after.Status != document.Status || after.Version != document.Version || after.HeadVersionID != document.HeadVersionID {
+		t.Fatalf("cancelled submit advanced document: before=%+v after=%+v", document, after)
+	}
+	caseAfter, err := f.services.Queries.repos.Cases.ByID(f.ctx, created.Case.ID)
+	if err != nil {
+		t.Fatalf("reload case after cancelled submit: %v", err)
+	}
+	if caseAfter.Status != caseBefore.Status || caseAfter.Version != caseBefore.Version {
+		t.Fatalf("cancelled submit advanced case: before=%+v after=%+v", caseBefore, caseAfter)
+	}
+}
