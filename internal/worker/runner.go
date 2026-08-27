@@ -120,12 +120,7 @@ func (r *Runner) ProcessOne(ctx context.Context, owner string) (bool, error) {
 		}
 		return false, fmt.Errorf("claim worker job: %w", err)
 	}
-	preacknowledged := job.Kind == "deadline_escalation" || job.Kind == "retention_due"
-	if preacknowledged {
-		if err := r.jobs.AcknowledgeDelivery(ctx, job.ID, owner, r.clock.Now()); err != nil {
-			return true, fmt.Errorf("acknowledge lifecycle job: %w", err)
-		}
-	}
+	delivery := job.Kind == "deadline_escalation" || job.Kind == "retention_due"
 	handler, ok := r.handlers[job.Kind]
 	if !ok {
 		err = fmt.Errorf("no handler registered for job kind %q", job.Kind)
@@ -134,7 +129,16 @@ func (r *Runner) ProcessOne(ctx context.Context, owner string) (bool, error) {
 	}
 	now := r.clock.Now()
 	if err == nil {
-		if !preacknowledged {
+		// Acknowledge delivery only after the handler succeeds. Acknowledging
+		// before processing stranded lifecycle jobs in "succeeded" when a
+		// transient escalation failure made them unclaimable on restart, since
+		// Fail requires status='running'. Now a handler failure falls through to
+		// the retry path with a persisted retry record.
+		if delivery {
+			if finishErr := r.jobs.AcknowledgeDelivery(ctx, job.ID, owner, now); finishErr != nil {
+				return true, finishErr
+			}
+		} else {
 			if finishErr := r.jobs.Succeed(ctx, job.ID, owner, now); finishErr != nil {
 				return true, finishErr
 			}

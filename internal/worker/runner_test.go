@@ -173,6 +173,53 @@ func TestRecoverExpiredLeaseMakesJobClaimableAfterRestart(t *testing.T) {
 	}
 }
 
+func TestProcessOneDeliveryFailureStaysRecoverable(t *testing.T) {
+	fixture := newWorkerFixture(t)
+	fixture.enqueue(t, "job_escalation", "deadline_escalation", 2)
+	wantFailure := errors.New("escalation channel temporarily unavailable")
+	called := 0
+	runner, err := NewRunner(fixture.db, fixture.clock, testLogger(), Config{Poll: time.Millisecond,
+		Lease: time.Second, Concurrency: 1, Owner: "worker-escalation"}, map[string]Handler{
+		"deadline_escalation": HandlerFunc(func(context.Context, domain.Job) error {
+			called++
+			return wantFailure
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error: %v", err)
+	}
+	worked, err := runner.ProcessOne(context.Background(), "worker-escalation-0")
+	if err != nil || !worked {
+		t.Fatalf("ProcessOne() worked=%v error=%v", worked, err)
+	}
+	stored, err := fixture.jobs.ByID(context.Background(), "job_escalation")
+	if err != nil {
+		t.Fatalf("read escalation job: %v", err)
+	}
+	if stored.Status != domain.JobRetry || stored.Attempts != 1 || stored.LeaseOwner != "" ||
+		stored.LastError != wantFailure.Error() {
+		t.Fatalf("escalation job after failure = %+v", stored)
+	}
+	var attempts int
+	if err := fixture.db.SQL().QueryRow(`SELECT COUNT(*) FROM retry_attempts WHERE job_id='job_escalation'`).Scan(&attempts); err != nil {
+		t.Fatalf("count retry attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("retry attempt rows = %d, want 1", attempts)
+	}
+	fixture.clock.Advance(backoff(stored.Attempts))
+	reclaimed, err := fixture.jobs.Claim(context.Background(), "worker-restart", fixture.clock.Now(), time.Minute)
+	if err != nil {
+		t.Fatalf("reclaim after restart: %v", err)
+	}
+	if reclaimed.ID != "job_escalation" || reclaimed.Attempts != 2 {
+		t.Fatalf("reclaimed job = %+v", reclaimed)
+	}
+	if called != 1 {
+		t.Fatalf("handler calls = %d, want 1", called)
+	}
+}
+
 func TestNewRunnerValidatesConfiguration(t *testing.T) {
 	fixture := newWorkerFixture(t)
 	tests := []Config{
