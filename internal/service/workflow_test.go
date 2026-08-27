@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -306,5 +307,116 @@ func TestUrgentAssignmentPreemptsOrdinaryConflictAtomically(t *testing.T) {
 	}
 	if firstStatus != string(domain.AssignmentCancelled) || urgentStatus != string(domain.AssignmentActive) {
 		t.Fatalf("assignment statuses first=%s urgent=%s", firstStatus, urgentStatus)
+	}
+}
+
+// failingAuditAppender delegates to the real writer but returns a persisted
+// audit row, then fails on the next Append call. This reproduces the reported
+// path where the final audit persistence fails after the document/case state
+// has already been mutated within the transaction.
+type failingAuditAppender struct {
+	real      *AuditWriter
+	allow     int
+	invoked   int
+	failAfter int
+	failErr   error
+}
+
+func (a *failingAuditAppender) Append(ctx context.Context, q storage.Querier, input AuditInput) (domain.AuditEvent, error) {
+	a.invoked++
+	if a.invoked > a.failAfter {
+		return domain.AuditEvent{}, a.failErr
+	}
+	return a.real.Append(ctx, q, input)
+}
+
+// TestUrgentAssignmentFailureKeepsOriginalScheduleIntact reproduces the
+// reported defect: when the final audit persistence fails during an urgent
+// preempting assignment, the original ordinary assignment must remain active
+// and the document/case status must be unchanged.
+func TestUrgentAssignmentFailureKeepsOriginalScheduleIntact(t *testing.T) {
+	f := newFixture(t)
+	created := f.createCase(t, []DocumentInput{standardDocument("ordinary.pdf"), standardDocument("urgent.pdf")}, "urgent-fail")
+	start := f.clock.Now().Add(time.Hour)
+	first, err := f.services.Assignments.Assign(f.ctx, f.principal(f.coordinator), created.Case.ID,
+		AssignInput{DocumentID: created.Documents[0].ID, AssigneeID: f.translator.ID,
+			AssignmentRole: domain.AssignmentTranslator, StartsAt: start, EndsAt: start.Add(6 * time.Hour)},
+		RequestMeta{RequestID: "req-ordinary-fail"})
+	if err != nil {
+		t.Fatalf("ordinary assignment error: %v", err)
+	}
+	ordinaryDocBefore, err := f.services.Queries.repos.Documents.ByID(f.ctx, created.Documents[0].ID)
+	if err != nil {
+		t.Fatalf("reload ordinary document: %v", err)
+	}
+	urgentDocBefore, err := f.services.Queries.repos.Documents.ByID(f.ctx, created.Documents[1].ID)
+	if err != nil {
+		t.Fatalf("reload urgent document: %v", err)
+	}
+	caseBefore, err := f.services.Queries.repos.Cases.ByID(f.ctx, created.Case.ID)
+	if err != nil {
+		t.Fatalf("reload case: %v", err)
+	}
+
+	// Swap the assignment manager for one whose audit appender fails on the
+	// urgent request. The ordinary assignment already wrote its audit event,
+	// so we count from the urgent call onward.
+	failingManager := &AssignmentManager{
+		db:     f.services.Assignments.db,
+		clock:  f.services.Assignments.clock,
+		repos:  f.services.Assignments.repos,
+		access: f.services.Assignments.access,
+		audit: &failingAuditAppender{real: f.services.Assignments.audit.(*AuditWriter),
+			failAfter: 0, failErr: fmt.Errorf("audit persistence failed")},
+	}
+	f.services.Assignments = failingManager
+
+	_, err = failingManager.Assign(f.ctx, f.principal(f.coordinator), created.Case.ID,
+		AssignInput{DocumentID: created.Documents[1].ID, AssigneeID: f.translator.ID,
+			AssignmentRole: domain.AssignmentTranslator, StartsAt: start.Add(time.Hour), EndsAt: start.Add(5 * time.Hour), Urgent: true},
+		RequestMeta{RequestID: "req-urgent-fail"})
+	if err == nil {
+		t.Fatalf("urgent assignment unexpectedly succeeded despite audit failure")
+	}
+
+	// The original ordinary assignment must remain active (not cancelled).
+	ordinaryAfter, err := f.services.Queries.repos.Documents.ByID(f.ctx, created.Documents[0].ID)
+	if err != nil {
+		t.Fatalf("reload ordinary document after failure: %v", err)
+	}
+	urgentAfter, err := f.services.Queries.repos.Documents.ByID(f.ctx, created.Documents[1].ID)
+	if err != nil {
+		t.Fatalf("reload urgent document after failure: %v", err)
+	}
+	caseAfter, err := f.services.Queries.repos.Cases.ByID(f.ctx, created.Case.ID)
+	if err != nil {
+		t.Fatalf("reload case after failure: %v", err)
+	}
+
+	var firstStatus string
+	if err := f.db.SQL().QueryRow(`SELECT status FROM assignments WHERE id=?`, first.Assignment.ID).Scan(&firstStatus); err != nil {
+		t.Fatalf("read first assignment status after failure: %v", err)
+	}
+	if firstStatus != string(domain.AssignmentActive) {
+		t.Fatalf("original assignment status = %s, want active after failed urgent insert", firstStatus)
+	}
+
+	// No urgent assignment row should have persisted.
+	var urgentCount int
+	if err := f.db.SQL().QueryRow(`SELECT COUNT(*) FROM assignments WHERE case_id=? AND urgent=1`, created.Case.ID).Scan(&urgentCount); err != nil {
+		t.Fatalf("count urgent assignments after failure: %v", err)
+	}
+	if urgentCount != 0 {
+		t.Fatalf("failed urgent transaction retained %d urgent assignment rows", urgentCount)
+	}
+
+	if ordinaryAfter.Status != ordinaryDocBefore.Status || ordinaryAfter.Version != ordinaryDocBefore.Version {
+		t.Fatalf("ordinary document changed after failed insert: before=%+v after=%+v", ordinaryDocBefore, ordinaryAfter)
+	}
+	if urgentAfter.Status != urgentDocBefore.Status || urgentAfter.Version != urgentDocBefore.Version {
+		t.Fatalf("urgent document changed after failed insert: before=%+v after=%+v", urgentDocBefore, urgentAfter)
+	}
+	if caseAfter.Status != caseBefore.Status || caseAfter.Version != caseBefore.Version {
+		t.Fatalf("case changed after failed insert: before=%+v after=%+v", caseBefore, caseAfter)
 	}
 }

@@ -12,11 +12,18 @@ import (
 	"github.com/11DingKing/20260826-legal-translation-go/internal/storage"
 )
 
+// auditAppender persists an audit event within a transaction. *AuditWriter
+// satisfies it in production; tests substitute a failing implementation to
+// exercise the failure path without depending on nondeterministic collisions.
+type auditAppender interface {
+	Append(ctx context.Context, q storage.Querier, input AuditInput) (domain.AuditEvent, error)
+}
+
 type AssignmentManager struct {
 	db     *storage.Database
 	clock  clock.Clock
 	repos  Repositories
-	audit  *AuditWriter
+	audit  auditAppender
 	access *Access
 }
 
@@ -85,13 +92,18 @@ func (s *AssignmentManager) Assign(ctx context.Context, principal domain.Princip
 		if conflict.Urgent {
 			return AssignmentResult{}, &domain.ConflictError{Resource: "assignee schedule", Reason: "cannot preempt another urgent assignment"}
 		}
-		if err := s.repos.Assignments.Cancel(ctx, conflict.ID, conflict.Version, now); err != nil {
-			return AssignmentResult{}, err
-		}
-		preempted = append(preempted, conflict)
 	}
 	err = s.db.WithinTx(ctx, nil, func(tx *sql.Tx) error {
 		assignments := s.repos.Assignments.With(tx)
+		// Preempt conflicting ordinary assignments inside the transaction so a
+		// failed commit (e.g. audit persistence) rolls back their cancellation
+		// alongside the new assignment, keeping the original schedule intact.
+		for _, conflict := range conflicts {
+			if err := assignments.Cancel(ctx, conflict.ID, conflict.Version, now); err != nil {
+				return err
+			}
+			preempted = append(preempted, conflict)
+		}
 		active, err := assignments.CountActive(ctx, assignee.ID)
 		if err != nil {
 			return err
